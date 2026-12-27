@@ -85,6 +85,8 @@ def render(standings, matches, now):
         text(16, 436 + i * 36, fixture(m, ars["team"]["id"], "%a %d %b  %H:%M"))
     rule(548)
     text(16, 562, "Updated " + now.astimezone(IST).strftime("%a %d %b %H:%M IST"))
+    d.rectangle([652, 554, 783, 594], outline=0, width=3)
+    text(718, 574, "CLOSE", 24, True, "mm")
     return im, boxes
 
 def save(im, path):
