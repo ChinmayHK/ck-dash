@@ -1,4 +1,4 @@
-import json, os, urllib.request, xml.etree.ElementTree as ET
+import json, os, math, random, itertools, urllib.request, xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
 from PIL import Image, ImageDraw, ImageFont
 
@@ -35,7 +35,7 @@ def mine(matches, tid):
 
 class Page:
     def __init__(self, tab, title):
-        self.im = Image.new("L", (800, 600), 255); self.d = ImageDraw.Draw(self.im); self.tab = tab; self.boxes = []
+        self.im = Image.new("L", (800, 600), 255); self.d = ImageDraw.Draw(self.im); self.tab = tab; self.boxes = []; self.note = ""
         self.t(400, 8, title, True, "ma", 36); self.rule(56, 4)
     def t(self, x, y, s, bold=False, a="la", z=24, fill=0):
         f = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSansMono%s.ttf" % ("-Bold" if bold else ""), z)
@@ -43,7 +43,7 @@ class Page:
         self.d.text((x, y), s, font=f, fill=fill, anchor=a)
     def rule(self, y, h=2): self.d.rectangle([16, y, 783, y + h - 1], fill=0)
     def save(self, path, now):
-        self.rule(458); self.t(16, 472, "Updated " + now.astimezone(IST).strftime("%a %d %b %H:%M IST"))
+        self.rule(458); self.t(16, 472, "Updated " + now.astimezone(IST).strftime("%a %d %b %H:%M IST") + self.note)
         for i, n in enumerate(TABS):
             x, on = 16 + i * 128, n == self.tab
             self.d.rectangle([x, 524, x + 128, 592], fill=0 if on else 255, outline=0, width=3)
@@ -88,42 +88,96 @@ def standings(matches):
             r = T.setdefault(m[side]["id"], [0, 0, 0]); r[0] += 3 if f > g else f == g; r[1] += f - g; r[2] += f
     return sorted(T, key=lambda k: T[k], reverse=True)
 
-def race(table, ars, matches):
-    p = Page("RACE", "TITLE RACE")
-    rows = table[:4] if ars in table[:4] else table[:3] + [ars]
+def title_odds(matches, sims=10000):
+    """Play out the unplayed fixtures many times. Each club's attack and defence come from
+    this season's goals, pulled towards the league average while games are few."""
     fin = [m for m in matches if done(m)]
-    weeks = sorted({m["matchday"] for m in fin})
-    order = [standings([m for m in fin if m["matchday"] <= w]) for w in weeks]
-    hist = {r["team"]["id"]: [o.index(r["team"]["id"]) + 1 if r["team"]["id"] in o else len(o) + 1 for o in order] for r in rows}
-    if weeks:
-        mx = max(4, max(max(v) for v in hist.values()))
-        X = lambda i: 70 + i * 580 / max(len(weeks) - 1, 1)
-        Y = lambda n: 86 + (n - 1) * 168 / (mx - 1)
-        p.t(44, Y(1), "1", a="rm"); p.t(44, Y(mx), str(mx), a="rm")
-        others = [r for r in rows if r is not ars]
-        for r in others + [ars]:
-            tid = r["team"]["id"]; pts = [(X(i), Y(n)) for i, n in enumerate(hist[tid])]
-            on = 8 if r is ars else [20, 12, 6][others.index(r)]
-            run = 0
-            for a, b in zip(pts, pts[1:]):
-                if r is ars: p.d.line([a, b], fill=0, width=7); continue
-                L = max(1, ((b[0]-a[0])**2 + (b[1]-a[1])**2) ** .5)
-                for j in range(int(L)):
-                    if (run + j) % (on + 7) < on:
-                        p.d.point([(a[0]+(b[0]-a[0])*j/L, a[1]+(b[1]-a[1])*j/L + k) for k in (-1, 0, 1)], fill=0)
-                run += int(L)
-        ends = sorted(rows, key=lambda r: hist[r["team"]["id"]][-1])
-        ly = 0
-        for r in ends:
-            x, y = X(len(weeks) - 1), Y(hist[r["team"]["id"]][-1]); ly = max(y, ly + 28, 86)
-            p.d.ellipse([x-7, y-7, x+7, y+7], fill=0); p.d.line([(x, y), (x+26, ly)], fill=0)
-            p.t(x + 32, ly, code(r["team"]), r is ars, "lm")
-    p.rule(276)
-    p.t(16, 284, "CLUB", True); p.t(190, 284, "PTS", True, "ra"); p.t(240, 284, "LAST 5", True); p.rule(316)
-    for i, r in enumerate(rows):
-        tid = r["team"]["id"]; y = 324 + i * 32
-        form = [result(m, tid)[0] for m in mine(matches, tid) if done(m)][-5:]
-        p.t(16, y, code(r["team"]), r is ars); p.t(190, y, str(r["points"]), r is ars, "ra"); p.t(240, y, " ".join(form), r is ars)
+    left = [m for m in matches if not done(m) and m["status"] != "CANCELLED"]
+    ids = sorted({m[k]["id"] for m in matches for k in ("homeTeam", "awayTeam")})
+    n, gf, ga, pts, hg, ag = ({i: 0 for i in ids} for _ in range(6))
+    for m in fin:
+        h, a = m["homeTeam"]["id"], m["awayTeam"]["id"]; x, y = m["score"]["fullTime"]["home"], m["score"]["fullTime"]["away"]
+        for t, f, c in ((h, x, y), (a, y, x)):
+            n[t] += 1; gf[t] += f; ga[t] += c; pts[t] += 3 if f > c else int(f == c)
+    home_avg = (sum(m["score"]["fullTime"]["home"] for m in fin) + 1.5 * 40) / (len(fin) + 40)
+    away_avg = (sum(m["score"]["fullTime"]["away"] for m in fin) + 1.2 * 40) / (len(fin) + 40)
+    avg, k = (home_avg + away_avg) / 2, 8
+    att = {t: (gf[t] + k * avg) / (n[t] + k) / avg for t in ids}
+    dfn = {t: (ga[t] + k * avg) / (n[t] + k) / avg for t in ids}
+    rng = random.Random(len(fin))
+    def draw(lam):
+        w = [math.exp(-lam) * lam ** g / math.factorial(g) for g in range(11)]
+        return rng.choices(range(11), cum_weights=list(itertools.accumulate(w)), k=sims)
+    score = {t: [pts[t] * 1000000 + (gf[t] - ga[t]) * 1000 + gf[t]] * sims for t in ids}
+    for m in left:
+        h, a = m["homeTeam"]["id"], m["awayTeam"]["id"]
+        for i, (x, y) in enumerate(zip(draw(home_avg * att[h] * dfn[a]), draw(away_avg * att[a] * dfn[h]))):
+            score[h][i] += (3000000 if x > y else 1000000 if x == y else 0) + (x - y) * 1000 + x
+            score[a][i] += (3000000 if y > x else 1000000 if x == y else 0) + (y - x) * 1000 + y
+    wins = {t: 0.0 for t in ids}
+    for i in range(sims):
+        best = max(score[t][i] for t in ids); top = [t for t in ids if score[t][i] == best]
+        for t in top: wins[t] += 1 / len(top)
+    return {t: wins[t] / sims for t in ids}, bool(left)
+
+def pct(p, open_season):
+    v = p * 100
+    if open_season and v > 99: return ">99%"
+    if open_season and v < 1: return "<1%"
+    return f"{v:.0f}%"
+
+def race(table, ars, matches):
+    p = Page("RACE", "TITLE RACE · POINTS")
+    rows = table[:4] if ars in table[:4] else table[:3] + [ars]
+    hist = {}
+    for r in rows:
+        tid = r["team"]["id"]; tot = [0]
+        for m in mine(matches, tid):
+            if done(m): tot.append(tot[-1] + {"W": 3, "D": 1, "L": 0}[result(m, tid)[0]])
+        hist[tid] = tot
+    games = max(1, max(len(h) for h in hist.values()) - 1)
+    top = max(h[-1] for h in hist.values())
+    step = 5 if top <= 30 else 10 if top <= 60 else 20
+    mx = max(step, -(-top // step) * step)
+    X = lambda g: 70 + g * 486 / games
+    Y = lambda v: 420 - v * 336 / mx
+    for v in range(0, mx + 1, step):
+        p.d.line([(70, Y(v)), (556, Y(v))], fill=170, width=1)
+        p.t(60, Y(v), str(v), a="rm")
+    every = 1 if games <= 8 else 5
+    for g in sorted({1, games, *range(every, games - 2, every)}):
+        p.t(X(g), 428, str(g), a="ma")
+    p.t(574, 428, "GAMES")
+    others = [r for r in rows if r is not ars]
+    for r in others + [ars]:
+        tid = r["team"]["id"]; pts = [(X(g), Y(v)) for g, v in enumerate(hist[tid])]
+        run = 0
+        for a, b in zip(pts, pts[1:]):
+            if r is ars: p.d.line([a, b], fill=0, width=7); continue
+            on = [22, 11, 4][others.index(r)]
+            L = max(1, ((b[0]-a[0])**2 + (b[1]-a[1])**2) ** .5)
+            for j in range(int(L)):
+                if (run + j) % (on + 7) < on:
+                    p.d.ellipse([a[0]+(b[0]-a[0])*j/L-1.5, a[1]+(b[1]-a[1])*j/L-1.5, a[0]+(b[0]-a[0])*j/L+1.5, a[1]+(b[1]-a[1])*j/L+1.5], fill=0)
+            run += int(L)
+    ends = sorted(rows, key=lambda r: (-hist[r["team"]["id"]][-1], r is not ars))
+    ys = []
+    for r in ends:
+        ys.append(max(Y(hist[r["team"]["id"]][-1]), (ys[-1] + 30) if ys else 106))
+    odds, still_open = title_odds(matches)
+    p.t(686, 68, "PTS", True); p.t(786, 68, "WIN", True, "ra")
+    for r, ly in zip(ends, ys):
+        h = hist[r["team"]["id"]]; x, y = X(len(h) - 1), Y(h[-1])
+        p.d.ellipse([x-6, y-6, x+6, y+6], fill=0)
+        # a short piece of the club's line style leads into its label
+        gap = 99 if r is ars else [22, 11, 4][others.index(r)]
+        p.d.line([(x, y), (586, ly)], fill=120, width=1)
+        for j in range(0, 30):
+            if j % (gap + 7) < gap: p.d.rectangle([586+j, ly-(3 if r is ars else 1), 587+j, ly+(3 if r is ars else 1)], fill=0)
+        b = r is ars
+        p.t(624, ly, code(r["team"]), b, "lm"); p.t(727, ly, str(h[-1]), b, "rm")
+        p.t(786, ly, pct(odds[r["team"]["id"]], still_open), b, "rm")
+    p.note = " · WIN: our model"
     return p
 
 def build(st, matches, heads, now, out="public"):
